@@ -1,0 +1,224 @@
+version: '3.8'
+
+services:
+  # SPIRE Server (runs on admin device)
+  spire-server:
+    image: ghcr.io/spiffe/spire-server:1.8.0
+    container_name: spire-server
+    hostname: spire-server
+    volumes:
+      - ./shared/configs/spire-server.conf:/opt/spire/conf/server/server.conf
+      - spire-server-data:/opt/spire/data
+    networks:
+      - zero-trust-network
+    ports:
+      - "8081:8081"
+    command: ["-config", "/opt/spire/conf/server/server.conf"]
+
+  # Admin Device - Control Plane
+  admin-service:
+    build:
+      context: ./admin-device
+      dockerfile: Dockerfile
+    container_name: admin-service
+    hostname: admin-service
+    environment:
+      - SERVICE_NAME=admin-service
+      - SERVICE_PORT=8080
+      - SPIRE_SERVER_ADDRESS=unix:///tmp/spire-server/api.sock
+    volumes:
+      - spire-server-data:/tmp/spire-server
+    networks:
+      - zero-trust-network
+    ports:
+      - "8080:8080"
+    depends_on:
+      - spire-server
+
+  # SPIRE Agent for Microservice Device 1
+  spire-agent-1:
+    image: ghcr.io/spiffe/spire-agent:1.8.0
+    container_name: spire-agent-1
+    hostname: spire-agent-1
+    volumes:
+      - ./shared/configs/spire-agent-1.conf:/opt/spire/conf/agent/agent.conf
+      - spire-agent-1-data:/opt/spire/data
+      - /var/run/docker.sock:/var/run/docker.sock
+    networks:
+      - zero-trust-network
+    depends_on:
+      - spire-server
+    command: ["-config", "/opt/spire/conf/agent/agent.conf"]
+
+  # Microservice Device 1 - User Service
+  user-service:
+    build:
+      context: ./microservice-device-1
+      dockerfile: Dockerfile
+    container_name: user-service
+    hostname: user-service
+    environment:
+      - SERVICE_NAME=user-service
+      - SERVICE_PORT=8082
+      - SPIRE_AGENT_ADDRESS=unix:///tmp/spire-agent/api.sock
+      - ADMIN_SERVICE_URL=http://admin-service:8080
+    volumes:
+      - spire-agent-1-data:/tmp/spire-agent
+    networks:
+      - zero-trust-network
+    ports:
+      - "8082:8082"
+    depends_on:
+      - spire-agent-1
+      - admin-service
+
+  # Envoy Proxy for User Service
+  envoy-user:
+    image: envoyproxy/envoy:v1.28-latest
+    container_name: envoy-user
+    hostname: envoy-user
+    volumes:
+      - ./shared/configs/envoy-user.yaml:/etc/envoy/envoy.yaml
+      - spire-agent-1-data:/tmp/spire-agent
+    networks:
+      - zero-trust-network
+    ports:
+      - "9001:9001"
+      - "9901:9901"
+    depends_on:
+      - user-service
+    command: ["-c", "/etc/envoy/envoy.yaml"]
+
+  # SPIRE Agent for Microservice Device 2
+  spire-agent-2:
+    image: ghcr.io/spiffe/spire-agent:1.8.0
+    container_name: spire-agent-2
+    hostname: spire-agent-2
+    volumes:
+      - ./shared/configs/spire-agent-2.conf:/opt/spire/conf/agent/agent.conf
+      - spire-agent-2-data:/opt/spire/data
+      - /var/run/docker.sock:/var/run/docker.sock
+    networks:
+      - zero-trust-network
+    depends_on:
+      - spire-server
+    command: ["-config", "/opt/spire/conf/agent/agent.conf"]
+
+  # Microservice Device 2 - Order Service
+  order-service:
+    build:
+      context: ./microservice-device-2
+      dockerfile: Dockerfile
+    container_name: order-service
+    hostname: order-service
+    environment:
+      - SERVICE_NAME=order-service
+      - SERVICE_PORT=8083
+      - SPIRE_AGENT_ADDRESS=unix:///tmp/spire-agent/api.sock
+      - ADMIN_SERVICE_URL=http://admin-service:8080
+      - USER_SERVICE_URL=http://envoy-user:9001
+    volumes:
+      - spire-agent-2-data:/tmp/spire-agent
+    networks:
+      - zero-trust-network
+    ports:
+      - "8083:8083"
+    depends_on:
+      - spire-agent-2
+      - admin-service
+
+  # Envoy Proxy for Order Service
+  envoy-order:
+    image: envoyproxy/envoy:v1.28-latest
+    container_name: envoy-order
+    hostname: envoy-order
+    volumes:
+      - ./shared/configs/envoy-order.yaml:/etc/envoy/envoy.yaml
+      - spire-agent-2-data:/tmp/spire-agent
+    networks:
+      - zero-trust-network
+    ports:
+      - "9002:9002"
+      - "9902:9902"
+    depends_on:
+      - order-service
+    command: ["-c", "/etc/envoy/envoy.yaml"]
+
+  # OPA Server
+  opa:
+    image: openpolicyagent/opa:latest
+    container_name: opa-server
+    hostname: opa-server
+    volumes:
+      - ./shared/policies:/policies
+    networks:
+      - zero-trust-network
+    ports:
+      - "8181:8181"
+    command:
+      - "run"
+      - "--server"
+      - "--addr=0.0.0.0:8181"
+      - "/policies"
+
+  # Attacker Device
+  attacker-service:
+    build:
+      context: ./attacker-device
+      dockerfile: Dockerfile
+    container_name: attacker-service
+    hostname: attacker-service
+    environment:
+      - SERVICE_NAME=attacker-service
+      - SERVICE_PORT=8084
+      - USER_SERVICE_URL=http://envoy-user:9001
+      - ORDER_SERVICE_URL=http://envoy-order:9002
+      - ADMIN_SERVICE_URL=http://admin-service:8080
+    networks:
+      - zero-trust-network
+    ports:
+      - "8084:8084"
+    depends_on:
+      - user-service
+      - order-service
+
+  # Defender Dashboard
+  defender-dashboard:
+    build:
+      context: ./frontend/defender-dashboard
+      dockerfile: Dockerfile
+    container_name: defender-dashboard
+    environment:
+      - REACT_APP_ADMIN_API=http://localhost:8080
+      - REACT_APP_WS_URL=ws://localhost:8080/ws
+    networks:
+      - zero-trust-network
+    ports:
+      - "3000:3000"
+    depends_on:
+      - admin-service
+
+  # Attacker Dashboard
+  attacker-dashboard:
+    build:
+      context: ./frontend/attacker-dashboard
+      dockerfile: Dockerfile
+    container_name: attacker-dashboard
+    environment:
+      - REACT_APP_ATTACKER_API=http://localhost:8084
+      - REACT_APP_WS_URL=ws://localhost:8084/ws
+    networks:
+      - zero-trust-network
+    ports:
+      - "3001:3000"
+    depends_on:
+      - attacker-service
+
+networks:
+  zero-trust-network:
+    driver: bridge
+
+volumes:
+  spire-server-data:
+  spire-agent-1-data:
+  spire-agent-2-data:
